@@ -99,6 +99,12 @@ jobs:
         fedora: ["44", "45"]
     container: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
     steps:
+      # Sans git dans le conteneur, actions/checkout télécharge une archive
+      # du dépôt, qui respecte .gitattributes : tools/ (export-ignore) en
+      # serait absent.
+      - name: Installation de git
+        run: dnf install -y -q git-core
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Activation de RPM Fusion
