@@ -96,6 +96,15 @@ else
     echo "Attention : shellcheck absent, vérification ignorée (sudo dnf install ShellCheck)."
 fi
 
+if command -v bats &> /dev/null; then
+    if ! bats "${SCRIPT_DIR}/tests"; then
+        error "Les tests unitaires échouent : corrigez-les avant de publier."
+        exit 1
+    fi
+else
+    echo "Attention : bats absent, tests unitaires ignorés (sudo dnf install bats)."
+fi
+
 # Une branche en retard sur origin ferait échouer le push après le commit
 # et le tag locaux : mieux vaut s'en apercevoir avant de modifier quoi que ce soit.
 if git -C "$SCRIPT_DIR" fetch --quiet origin "$DEFAULT_BRANCH" 2> /dev/null; then
@@ -162,7 +171,7 @@ if [[ -x "$SCREENSHOTS_TOOL" ]]; then
 fi
 echo "  $((step++)). Commiter : « Release $tag »"
 echo "  $((step++)). Créer le tag $tag"
-echo "  $((step++)). Pousser $DEFAULT_BRANCH et $tag vers origin"
+echo "  $((step++)). Pousser $DEFAULT_BRANCH et $tag vers origin (push atomique)"
 echo
 read -r -p "Confirmer ? [y/N] : " answer
 [[ "${answer,,}" == "y" ]] || { echo "Annulé."; exit 1; }
@@ -213,8 +222,10 @@ fi
 git -C "$SCRIPT_DIR" add "${files_to_commit[@]}"
 git -C "$SCRIPT_DIR" commit -m "Release ${tag}"
 git -C "$SCRIPT_DIR" tag -a "$tag" -m "$tag"
-git -C "$SCRIPT_DIR" push origin "$DEFAULT_BRANCH"
-git -C "$SCRIPT_DIR" push origin "$tag"
+# --atomic : la branche et le tag sont publiés ensemble ou pas du tout.
+# Deux push successifs pouvaient laisser la branche publiée sans son tag
+# (ou l'inverse) si le second échouait.
+git -C "$SCRIPT_DIR" push --atomic origin "$DEFAULT_BRANCH" "$tag"
 
 echo
 echo "Publié : $tag"

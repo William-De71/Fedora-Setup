@@ -75,7 +75,7 @@
                 <tr><td><code>--no-repos</code></td><td>Ignorer les dépôts tiers</td></tr>
                 <tr><td><code>--no-lists</code></td><td>Ignorer <code>rpm.list</code> et <code>flatpak.list</code></td></tr>
                 <tr><td><code>--no-gnome-ext</code></td><td>Ignorer les extensions GNOME</td></tr>
-                <tr><td><code>-y</code>, <code>--yes</code></td><td>Répondre « oui » à tout (non interactif)</td></tr>
+                <tr><td><code>-y</code>, <code>--yes</code></td><td>Non interactif : valide les confirmations, laisse « non » aux choix risqués</td></tr>
                 <tr><td><code>-q</code>, <code>--quiet</code></td><td>Affichage compact, détails dans le journal</td></tr>
                 <tr><td><code>-n</code>, <code>--dry-run</code></td><td>Simulation, sans <code>sudo</code> requis</td></tr>
                 <tr><td><code>--snapshot</code></td><td>Instantané Btrfs avant modification</td></tr>
@@ -126,6 +126,31 @@
         </div>
     </div>
 
+    <div class="opt" id="yes">
+        <div class="opt-head">
+            <h3>--yes</h3>
+        </div>
+        <p>
+            Exécution sans surveillance : aucune question n'est posée. Les
+            <strong>confirmations</strong> de ce que vous avez demandé
+            (« installer distrobox ? », « activer firewalld ? ») sont validées.
+        </p>
+        <p>
+            Les <strong>choix</strong> qui remplacent un composant du système
+            ou passent outre un avertissement gardent en revanche leur
+            réponse par défaut, « non », et le script l'affiche :
+        </p>
+        <ul>
+            <li>TLP à la place de tuned / power-profiles-daemon, auto-tune powertop (<code>--laptop</code>)</li>
+            <li>poursuivre sur un poste sans batterie (<code>--laptop</code>) ou sans zram (<code>--memory</code>)</li>
+            <li>DNS-over-TLS via Quad9 (<code>--security</code>)</li>
+            <li>virtualisation sans VT-x / AMD-V (<code>--devtools</code>)</li>
+            <li>montée de version sur batterie (<code>--upgrade</code>)</li>
+            <li>suppression des anciens instantanés Btrfs (<code>--clean</code>)</li>
+        </ul>
+        <p>Pour ces choix, lancez l'option sans <code>--yes</code> et répondez vous-même.</p>
+    </div>
+
     <div class="opt" id="snapshot">
         <div class="opt-head">
             <h3>--snapshot</h3>
@@ -147,13 +172,28 @@
                 racine Btrfs, l'option est sans effet et le signale.
             </p>
         </div>
+        <div class="note warn">
+            <div class="note-label">Ni /boot ni /home</div>
+            <p>
+                Sur Fedora, <code>/boot</code> est une partition ext4 séparée et
+                <code>/home</code> un sous-volume distinct : ni l'un ni l'autre
+                n'est dans l'instantané. Revenir à un instantané après une mise
+                à jour du noyau laisse <code>/boot</code> désynchronisé : voir
+                <a href="troubleshooting.html#instantane">Revenir à un instantané</a>.
+                L'usage le plus sûr reste la récupération de fichiers. Les 3
+                instantanés les plus récents sont conservés par
+                <a href="#clean"><code>--clean</code></a>.
+            </p>
+        </div>
     </div>
 
     <h2 id="autonomes">Options autonomes</h2>
 
     <p>
         Chacune fait son travail puis s'arrête, sans lancer le flux de
-        post-installation. Aucune ne s'exécute d'elle-même.
+        post-installation. Aucune ne s'exécute d'elle-même, et une seule
+        peut être demandée à la fois : <code>--clean --memory</code> est
+        refusé.
     </p>
 
     <div class="opt" id="update-system">
@@ -202,6 +242,7 @@
             <li>Anciens noyaux au-delà de la limite</li>
             <li>Runtimes Flatpak inutilisés</li>
             <li>Journaux du script : les 10 plus récents sont conservés</li>
+            <li>Instantanés Btrfs de <code>--snapshot</code> : les 3 plus récents sont conservés, les autres supprimés sur confirmation</li>
             <li>TRIM du SSD, en vérifiant que <code>fstrim.timer</code> est actif</li>
         </ul>
         <p>L'espace récupéré est affiché à la fin.</p>
@@ -248,7 +289,7 @@
             <p>
                 Si zram est absent, le script prévient et demande confirmation :
                 un <code>swappiness</code> élevé solliciterait alors fortement le
-                disque.
+                disque. Avec <code>--yes</code>, la réponse est « non ».
             </p>
         </div>
     </div>
@@ -272,7 +313,7 @@
             </li>
             <li><code>cups</code> — proposé uniquement si <strong>aucune imprimante n'est configurée</strong></li>
             <li><code>bluetooth</code> — proposé uniquement si <strong>aucun contrôleur n'est détecté</strong></li>
-            <li>Délai du menu GRUB, réduit à 1 seconde</li>
+            <li>Délai du menu GRUB, réduit à 1 seconde — sauf si Fedora masque déjà le menu (<code>menu_auto_hide</code>, cas d'un système unique) : le délai n'est alors jamais attendu</li>
         </ul>
         <div class="note safe">
             <div class="note-label">Réversible</div>
@@ -280,7 +321,8 @@
                 Les services sont <strong>désactivés, pas masqués</strong> : un
                 <code>sudo systemctl enable &lt;service&gt;</code> suffit à revenir
                 en arrière. Le fichier GRUB est sauvegardé en
-                <code>/etc/default/grub.bak</code>.
+                <code>/etc/default/grub.bak</code> ; si la sauvegarde échoue, il
+                n'est pas modifié.
             </p>
         </div>
         <div class="note">
@@ -371,12 +413,17 @@
             </li>
             <li>
                 <strong>Mises à jour automatiques</strong> — configurées en
-                téléchargement et notification uniquement, jamais en installation
-                silencieuse, qui peut redémarrer des services en pleine session.
+                téléchargement seul, jamais en installation silencieuse, qui peut
+                redémarrer des services en pleine session. Aucune notification
+                n'apparaît au bureau : le résultat est dans
+                <code>journalctl -u dnf5-automatic</code>, et
+                <code>dnf check-update</code> liste ce qui attend.
             </li>
             <li>
                 <strong>DNS-over-TLS</strong> — chiffre les requêtes via Quad9, en
-                mode opportuniste.
+                mode opportuniste. <code>Domains=~.</code> fait de Quad9 la route
+                par défaut : sans lui, le DNS fourni par le réseau continuerait
+                d'être interrogé en clair en parallèle.
             </li>
         </ul>
         <div class="note safe">
@@ -394,7 +441,10 @@
             <div class="note-label">Pourquoi le mode opportuniste</div>
             <p>
                 En mode strict, un portail captif ou un réseau bloquant le port
-                853 rendrait toute résolution impossible.
+                853 rendrait toute résolution impossible. La contrepartie : ce
+                mode ne vérifie pas l'identité du serveur et repasse en clair sans
+                prévenir si TLS échoue. Il protège de l'écoute passive, pas d'un
+                attaquant actif sur le réseau.
             </p>
         </div>
     </div>
@@ -417,7 +467,11 @@
             <li>
                 <strong>Virtualisation KVM</strong> — <code>qemu-kvm</code>,
                 <code>libvirt</code>, <code>virt-manager</code>. Le support
-                VT-x / AMD-V est vérifié d'abord ; l'utilisateur est ajouté au
+                VT-x / AMD-V est vérifié d'abord. Juste après l'installation, les
+                démons modulaires de libvirt (<code>virtqemud</code>,
+                <code>virtnetworkd</code>…, activés par socket) sont démarrés ;
+                une virtualisation déjà installée n'est jamais réactivée.
+                L'utilisateur est ajouté au
                 groupe <code>libvirt</code>, faute de quoi
                 <code>virt-manager</code> réclame le mot de passe root à chaque
                 lancement.
@@ -535,6 +589,8 @@
         <p>
             L'ancien fichier est <strong>sauvegardé en
             <code>~/.bashrc.bak</code></strong> s'il existe et diffère du gabarit.
+            Une sauvegarde déjà présente n'est jamais écrasée : la suivante
+            prend un suffixe horodaté (<code>~/.bashrc.bak.AAAAMMJJ-HHMMSS</code>).
         </p>
     </div>
 
@@ -549,7 +605,7 @@
                 <tr>
                     <td><code>--install</code></td>
                     <td>Copie ou clone le projet dans <code>/opt/fedora-setup</code>, crée le lien dans le <code>PATH</code></td>
-                    <td>Oui — les régénère depuis les gabarits</td>
+                    <td>Oui — les régénère depuis les gabarits, après avoir sauvegardé une liste modifiée en <code>&lt;liste&gt;.bak.&lt;date&gt;</code></td>
                 </tr>
                 <tr>
                     <td><code>--update</code></td>

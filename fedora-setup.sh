@@ -93,6 +93,7 @@ DO_SNAPSHOT=0      # Instantané Btrfs avant modification (--snapshot)
 # appeler après le parsing, au lieu du traitement principal. Vide = flux
 # normal de post-installation.
 ACTION=""
+ACTION_OPT=""      # option correspondante (--clean…), pour les messages
 
 # Mis à 1 par une action autonome après laquelle un redémarrage peut être
 # nécessaire (--update-system) : main() propose alors de redémarrer.
@@ -192,6 +193,11 @@ run() {
 #   $1 : la question
 # Renvoie 0 pour « oui », 1 pour « non ». Avec --yes (ASSUME_YES=1),
 # répond automatiquement « oui » sans rien demander.
+#
+# À réserver aux CONFIRMATIONS de l'action demandée (« installer X ? »,
+# « activer Y ? ») : --yes signifie « je valide ce que j'ai lancé ».
+# Pour un choix qui remplace un réglage existant ou qui passe outre un
+# avertissement, utiliser ask_choice.
 ask_yes_no() {
     local question="$1" answer
     if [[ $ASSUME_YES -eq 1 ]]; then
@@ -200,6 +206,33 @@ ask_yes_no() {
     echo -ne "    ${question} [y/N] : "
     read -r answer
     [[ "${answer,,}" == "y" ]]
+}
+
+# Pose une question oui/non dont la réponse sûre est « non » : remplacer un
+# composant du système (tuned par TLP, DNS du réseau par Quad9…) ou
+# continuer malgré un avertissement (pas de zram, pas de batterie…).
+#   $1 : la question
+# Avec --yes, la réponse est « non » : une exécution sans surveillance ne
+# doit jamais prendre seule une décision que l'avertissement déconseille.
+ask_choice() {
+    local question="$1" answer
+    if [[ $ASSUME_YES -eq 1 ]]; then
+        info "${question} ${C_YELLOW}non${C_RESET} (choix laissé par défaut avec --yes)"
+        return 1
+    fi
+    echo -ne "    ${question} [y/N] : "
+    read -r answer
+    [[ "${answer,,}" == "y" ]]
+}
+
+# Supprime les espaces en début et en fin de chaîne (sans sous-processus,
+# et sans interpréter les guillemets comme le ferait xargs).
+#   $1 : la chaîne
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
 }
 
 # Vrai si le paquet RPM est installé
@@ -265,13 +298,17 @@ Options :
   --no-repos      Ne pas ajouter les dépôts tiers de repos.list
   --no-lists      Ne pas traiter les fichiers de listes rpm.list/flatpak.list
   --no-gnome-ext  Ne pas traiter la liste gnome-extensions.list
-  -y, --yes       Répondre « oui » à toutes les questions (non interactif)
+  -y, --yes       Non interactif : valide les confirmations (« installer
+                  X ? »), mais laisse « non » aux choix qui remplacent un
+                  composant ou passent outre un avertissement (TLP à la
+                  place de tuned, DNS Quad9, pas de zram, pas de batterie…)
   -q, --quiet     Affichage compact (OK/ERREUR), détails uniquement dans le log
   -n, --dry-run   Simulation : affiche les commandes sans rien exécuter.
                   Utilisable sans sudo, pour auditer ce que ferait le script.
   --snapshot      Créer un instantané Btrfs de / avant toute modification
                   (filet de sécurité en cas de mise à jour ratée ; sans
-                  effet si la racine n'est pas en Btrfs)
+                  effet si la racine n'est pas en Btrfs). N'inclut ni /boot
+                  ni /home.
   -v, --version   Afficher la version du script
   -h, --help      Afficher cette aide
 
@@ -284,7 +321,9 @@ Installation système (rend la commande « ${CMD_NAME} » appelable partout) :
                   Régénère aussi les listes réelles (rpm.list,
                   flatpak.list, repos.list, gnome-extensions.list)
                   depuis les gabarits *.list.example du dépôt : c'est
-                  une remise à zéro volontaire de vos personnalisations.
+                  une remise à zéro volontaire de vos personnalisations
+                  (une liste modifiée est d'abord sauvegardée en
+                  <liste>.bak.<date>).
   --update        Mettre à jour vers la dernière release taggée (vX.Y.Z)
                   dans ${INSTALL_DIR} (nécessite un remote git configuré).
                   Sans tag disponible, se rabat sur un git pull classique.
@@ -312,9 +351,10 @@ Nettoyage & maintenance :
   --clean         Récupérer de l'espace disque : paquets orphelins, cache
                   DNF, journal systemd (plafonné à ${JOURNAL_MAX_SIZE}),
                   anciens noyaux, runtimes Flatpak inutilisés, anciens
-                  journaux du script (${SETUP_LOG_KEEP} conservés) et TRIM
-                  du SSD. Affiche l'espace récupéré. N'est jamais exécuté
-                  automatiquement.
+                  journaux du script (${SETUP_LOG_KEEP} conservés), anciens
+                  instantanés Btrfs (${SNAPSHOT_KEEP} conservés, sur
+                  confirmation) et TRIM du SSD. Affiche l'espace récupéré.
+                  N'est jamais exécuté automatiquement.
 
 Réactivité du système :
   --memory        Adapter les réglages mémoire du noyau au swap zram de
@@ -476,11 +516,16 @@ checks() {
 
 # Ajoute une option dans /etc/dnf/dnf.conf si elle n'y figure pas déjà
 # (on ne modifie jamais une valeur choisie par l'utilisateur).
+#
+# La clé est reconnue avec ou sans espaces autour du « = » (« key = value »
+# est aussi valide pour DNF). Si le fichier ne se termine pas par un saut de
+# ligne, on en ajoute un : sinon la nouvelle option serait collée à la
+# dernière ligne existante, la rendant invalide.
 dnf_conf_set() {
-    local key="$1" value="$2"
-    if ! grep -q "^${key}=" /etc/dnf/dnf.conf; then
+    local key="$1" value="$2" conf="/etc/dnf/dnf.conf"
+    if ! grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$conf"; then
         run "Option DNF ${key}=${value}" \
-            bash -c "echo '${key}=${value}' >> /etc/dnf/dnf.conf"
+            bash -c "[ -s '$conf' ] && [ -n \"\$(tail -c1 '$conf')\" ] && echo >> '$conf'; echo '${key}=${value}' >> '$conf'"
     fi
 }
 
@@ -568,12 +613,19 @@ install_repos() {
 
         # Découpe « nom | clé_gpg | url_repo » et supprime les espaces autour
         IFS='|' read -r name gpgkey repourl <<< "$line"
-        name="$(echo "$name" | xargs)"
-        gpgkey="$(echo "$gpgkey" | xargs)"
-        repourl="$(echo "$repourl" | xargs)"
+        name="$(trim "$name")"
+        gpgkey="$(trim "$gpgkey")"
+        repourl="$(trim "$repourl")"
 
         if [[ -z "$name" || -z "$gpgkey" || -z "$repourl" ]]; then
             error "Ligne repos.list mal formée (attendu « nom | clé | url ») : $line"
+            continue
+        fi
+
+        # Le nom devient un nom de fichier dans /etc/yum.repos.d : on refuse
+        # tout ce qui pourrait en sortir (« / », « .. ») ou surprendre dnf.
+        if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            error "Nom de dépôt invalide « $name » (lettres, chiffres, . _ - uniquement)."
             continue
         fi
 
@@ -616,7 +668,12 @@ update_firmwares() {
     # on ne considère donc pas ces retours comme des erreurs bloquantes.
     run "Rafraîchissement des métadonnées" fwupdmgr refresh --force
     if fwupdmgr get-updates >> "$LOG_FILE" 2>&1; then
-        run "Application des mises à jour firmware" fwupdmgr update -y
+        # -y répond aussi « oui » à « redémarrer maintenant ? » après une mise
+        # à jour UEFI : la machine redémarrerait en plein milieu du script.
+        # --no-reboot-check supprime cette question ; le redémarrage est
+        # proposé en fin de script (ask_reboot).
+        run "Application des mises à jour firmware" \
+            fwupdmgr update -y --no-reboot-check
     else
         info "Aucune mise à jour firmware disponible"
     fi
@@ -663,15 +720,84 @@ gpu_detect() {
     done <<< "$GPU_INFO"
 }
 
+# Branche du pilote NVIDIA de RPM Fusion adaptée à la génération du GPU,
+# déduite du nom de code de la puce affiché par lspci (ex. « GP108GLM ») :
+#   ""        pilote courant (Turing et plus récents : TU, GA, AD, GB, GH…)
+#   "-580xx"  Maxwell (GM), Pascal (GP), Volta (GV) : abandonnés à partir
+#             du pilote 590, maintenus dans la branche 580
+#   "-470xx"  Kepler (GK)
+#   "-390xx"  Fermi (GF)
+# Affiche « unsupported » pour une puce plus ancienne (aucun pilote
+# propriétaire maintenu) et « unknown » si le nom de code est illisible.
+#   $1 : lignes lspci des contrôleurs graphiques NVIDIA
+nvidia_branch() {
+    local codename
+    codename="$(grep -oE '\b(G[FKMPV]|TU|GA|AD|GB|GH|G[0-9]{2}|GT[0-9]{3}|NV[0-9]+)[0-9A-Z]*\b' <<< "$1" \
+        | head -n1)"
+    case "$codename" in
+        GF*)                    echo "-390xx" ;;
+        GK*)                    echo "-470xx" ;;
+        GM*|GP*|GV*)            echo "-580xx" ;;
+        TU*|GA*|AD*|GB*|GH*)    echo "" ;;
+        G[0-9]*|GT[0-9]*|NV*)   echo "unsupported" ;;
+        *)                      echo "unknown" ;;
+    esac
+}
+
 # NVIDIA : pilote propriétaire akmod (recompilé automatiquement à chaque
 # nouveau noyau) + support CUDA/NVENC/VAAPI. Nécessite RPM Fusion nonfree.
+#
+# Le paquet « akmod-nvidia » suit toujours le dernier pilote, qui abandonne
+# régulièrement des générations de GPU : l'installer sur une carte Pascal
+# (ex. Quadro P520) donnerait un pilote incapable de la prendre en charge.
+# La branche est donc choisie selon la puce, et un pilote déjà installé
+# (quelle que soit sa branche) n'est jamais remplacé.
 gpu_nvidia() {
-    run "Pilote NVIDIA (akmod-nvidia)" \
-        dnf install -y akmod-nvidia
-    run "Support CUDA / NVENC (xorg-x11-drv-nvidia-cuda)" \
-        dnf install -y xorg-x11-drv-nvidia-cuda
-    run "Accélération vidéo NVIDIA (nvidia-vaapi-driver)" \
-        dnf install -y nvidia-vaapi-driver libva-utils vdpauinfo
+    local nvidia_lines branch installed
+    nvidia_lines="$(grep -i nvidia <<< "$GPU_INFO")"
+
+    installed="$(rpm -qa --qf '%{NAME}\n' 'akmod-nvidia*' 2>/dev/null | head -n1)"
+    if [[ -n "$installed" ]]; then
+        info "Pilote NVIDIA déjà installé (${installed}) : conservé tel quel."
+        branch="${installed#akmod-nvidia}"
+        # Seules les branches « -NNNxx » ont un paquet -cuda associé.
+        [[ "$branch" =~ ^(-[0-9]+xx)?$ ]] || branch=""
+    else
+        branch="$(nvidia_branch "$nvidia_lines")"
+        case "$branch" in
+            unsupported)
+                info "${C_YELLOW}GPU NVIDIA trop ancien pour un pilote propriétaire maintenu :${C_RESET}"
+                info "${C_YELLOW}le pilote libre nouveau (déjà présent) reste utilisé.${C_RESET}"
+                return 0
+                ;;
+            unknown)
+                info "${C_YELLOW}Génération du GPU NVIDIA non reconnue : installation du pilote${C_RESET}"
+                info "${C_YELLOW}courant. Vérifiez la compatibilité sur https://rpmfusion.org/Howto/NVIDIA${C_RESET}"
+                branch=""
+                ;;
+            "")
+                ;;
+            *)
+                info "GPU NVIDIA d'ancienne génération : branche ${C_BOLD}${branch#-}${C_RESET} du pilote."
+                ;;
+        esac
+        run "Pilote NVIDIA (akmod-nvidia${branch})" \
+            dnf install -y "akmod-nvidia${branch}"
+    fi
+
+    if ! pkg_installed "xorg-x11-drv-nvidia${branch}-cuda"; then
+        run "Support CUDA / NVENC (xorg-x11-drv-nvidia${branch}-cuda)" \
+            dnf install -y "xorg-x11-drv-nvidia${branch}-cuda"
+    fi
+    # libva-nvidia-driver : nouveau nom de nvidia-vaapi-driver. Un seul nom
+    # inconnu ferait échouer toute la commande dnf5 (skip_unavailable=false).
+    if ! pkg_installed libva-nvidia-driver; then
+        run "Accélération vidéo NVIDIA (libva-nvidia-driver)" \
+            dnf install -y libva-nvidia-driver libva-utils vdpauinfo
+    fi
+
+    # Pilote déjà en place : module compilé et signé lors de son installation.
+    [[ -n "$installed" ]] && return 0
 
     # Le module noyau est compilé en arrière-plan par akmods : il ne faut
     # pas redémarrer avant la fin de la compilation.
@@ -692,13 +818,20 @@ gpu_intel() {
         dnf install -y intel-media-driver
 }
 
-# AMD : pilote libre inclus dans Mesa ; on remplace les drivers VAAPI/VDPAU
-# bridés de Fedora par les versions complètes "freeworld" de RPM Fusion.
+# AMD : pilote libre inclus dans Mesa ; on ajoute le pilote VAAPI complet
+# « freeworld » de RPM Fusion (H.264/H.265 matériels, bridés chez Fedora).
+#
+# Depuis que Fedora fournit le VAAPI dans mesa-dri-drivers, il n'y a plus
+# de paquet mesa-va-drivers à échanger : mesa-va-drivers-freeworld
+# s'installe à côté sans conflit. Mesa a par ailleurs abandonné VDPAU
+# (plus de mesa-vdpau-drivers-freeworld).
 gpu_amd() {
+    if pkg_installed mesa-va-drivers-freeworld; then
+        info "Pilote VAAPI freeworld déjà en place"
+        return 0
+    fi
     run "Codecs Mesa VAAPI freeworld" \
-        dnf swap -y mesa-va-drivers mesa-va-drivers-freeworld --allowerasing
-    run "Codecs Mesa VDPAU freeworld" \
-        dnf swap -y mesa-vdpau-drivers mesa-vdpau-drivers-freeworld --allowerasing
+        dnf install -y mesa-va-drivers-freeworld
 }
 
 setup_gpu() {
@@ -762,12 +895,71 @@ resolve_list() {
     fi
 }
 
-# Lit un fichier de liste et exécute install/remove pour chaque entrée.
+# Lit une liste au format add:/del: et range chaque entrée dans l'un des
+# deux tableaux dont les noms sont fournis (lignes vides et commentaires
+# ignorés, add: implicite).
+#   $1 : chemin du fichier
+#   $2 : nom du tableau recevant les entrées « add »
+#   $3 : nom du tableau recevant les entrées « del »
+parse_list() {
+    local file="$1" line
+    local -n _adds="$2" _dels="$3"
+    _adds=(); _dels=()
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="$(trim "$line")"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+
+        case "$line" in
+            add:*) _adds+=("$(trim "${line#add:}")") ;;
+            del:*) _dels+=("$(trim "${line#del:}")") ;;
+            *)     _adds+=("$line") ;;
+        esac
+    done < "$file"
+}
+
+# Exécute une commande sur tout un lot de paquets en un seul appel (une
+# transaction DNF au lieu d'une par paquet : les métadonnées ne sont
+# chargées qu'une fois). Si le lot échoue — typiquement un seul nom
+# inconnu, qui fait refuser toute la transaction à dnf5 —, cet échec est
+# retiré du bilan et chaque paquet est retenté seul, pour que le
+# récapitulatif désigne précisément le ou les paquets fautifs.
+#   $1 : libellé (ex. « Installation RPM »)
+#   $2 : nom du tableau contenant les paquets
+#   $@ : la commande, à laquelle les paquets sont ajoutés
+run_batch() {
+    local label="$1"
+    local -n _pkgs="$2"
+    shift 2
+
+    local n=${#_pkgs[@]}
+    [[ $n -eq 0 ]] && return 0
+    if [[ $n -eq 1 ]]; then
+        run "${label} ${_pkgs[0]}" "$@" "${_pkgs[0]}"
+        return
+    fi
+
+    if run "${label} (${n} paquets)" "$@" "${_pkgs[@]}"; then
+        return 0
+    fi
+
+    COUNT_FAIL=$((COUNT_FAIL - 1))
+    unset 'FAILED_ACTIONS[-1]'
+    info "${C_YELLOW}Échec du lot : nouvel essai paquet par paquet pour isoler le problème.${C_RESET}"
+
+    local p rc=0
+    for p in "${_pkgs[@]}"; do
+        run "${label} ${p}" "$@" "$p" || rc=1
+    done
+    return "$rc"
+}
+
+# Lit un fichier de liste et installe/supprime ce qui doit l'être. Seules les
+# entrées qui demandent un changement sont retenues (idempotence).
 #   $1 : chemin du fichier
 #   $2 : type ("rpm" ou "flatpak")
 process_list() {
     local file="$1" type="$2"
-    local line action pkg
 
     local resolved
     resolved="$(resolve_list "$file")"
@@ -780,35 +972,32 @@ process_list() {
         file="$resolved"
     fi
 
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        # Nettoyage : espaces autour, commentaires, lignes vides
-        line="${line#"${line%%[![:space:]]*}"}"   # trim gauche
-        line="${line%"${line##*[![:space:]]}"}"   # trim droite
-        [[ -z "$line" || "$line" == \#* ]] && continue
+    local -a adds dels to_add=() to_del=()
+    parse_list "$file" adds dels
 
-        # Détermine l'action : add:/del:, sinon add implicite
-        case "$line" in
-            add:*) action="add"; pkg="${line#add:}" ;;
-            del:*) action="del"; pkg="${line#del:}" ;;
-            *)     action="add"; pkg="$line" ;;
-        esac
+    local is_installed="pkg_installed"
+    [[ "$type" == "flatpak" ]] && is_installed="flatpak_installed"
 
-        if [[ "$type" == "rpm" ]]; then
-            if [[ "$action" == "add" ]] && ! pkg_installed "$pkg"; then
-                run "Installation RPM $pkg" dnf install -y "$pkg"
-            elif [[ "$action" == "del" ]] && pkg_installed "$pkg"; then
-                run "Suppression RPM $pkg" dnf remove -y "$pkg"
-            fi
-        else
-            if [[ "$action" == "add" ]] && ! flatpak_installed "$pkg"; then
-                run "Installation Flatpak $pkg" \
-                    flatpak install flathub --noninteractive -y "$pkg"
-            elif [[ "$action" == "del" ]] && flatpak_installed "$pkg"; then
-                run "Suppression Flatpak $pkg" \
-                    flatpak uninstall --noninteractive -y "$pkg"
-            fi
-        fi
-    done < "$file"
+    local pkg
+    for pkg in "${dels[@]}"; do
+        "$is_installed" "$pkg" && to_del+=("$pkg")
+    done
+    for pkg in "${adds[@]}"; do
+        "$is_installed" "$pkg" || to_add+=("$pkg")
+    done
+
+    if [[ ${#to_add[@]} -eq 0 && ${#to_del[@]} -eq 0 ]]; then
+        info "Rien à changer : la liste est déjà appliquée."
+        return 0
+    fi
+
+    if [[ "$type" == "rpm" ]]; then
+        run_batch "Suppression RPM" to_del dnf remove -y
+        run_batch "Installation RPM" to_add dnf install -y
+    else
+        run_batch "Suppression Flatpak" to_del flatpak uninstall --noninteractive -y
+        run_batch "Installation Flatpak" to_add flatpak install flathub --noninteractive -y
+    fi
 }
 
 install_lists() {
@@ -835,11 +1024,15 @@ install_lists() {
 
 # Détermine l'utilisateur réel derrière le sudo : propriétaire de la session
 # GNOME (extensions), du ~/.bashrc, et membre ajouté aux groupes libvirt/docker.
+#
+# SUDO_USER vaut « root » quand sudo est lancé depuis un shell déjà root
+# (sudo -s, su -) : on le refuse, sans quoi les extensions, le .bashrc et
+# les groupes docker/libvirt seraient appliqués à root sans un mot.
 real_user() {
-    if [[ -n "${SUDO_USER:-}" ]]; then
+    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
         echo "$SUDO_USER"
     else
-        error "Impossible de déterminer l'utilisateur réel (lancez via sudo, pas en root direct)."
+        error "Impossible de déterminer l'utilisateur réel : lancez le script via sudo depuis votre session, pas depuis un shell root."
         return 1
     fi
 }
@@ -869,9 +1062,24 @@ gext_installed() {
     run_as_gnome_user sh -c 'command -v gext' &> /dev/null
 }
 
-# Vrai si l'extension (UUID) est installée (activée ou non) pour l'utilisateur cible
+# Vrai si l'extension (UUID) est installée (activée ou non) pour l'utilisateur
+# cible. La sortie est découpée en mots au format d'un UUID, puis comparée
+# exactement : une recherche de sous-chaîne confondrait « foo@bar » avec
+# « foo@bar.baz ». Pas de grep -q : sous pipefail, sa sortie anticipée peut
+# faire échouer le maillon précédent (SIGPIPE) alors que l'UUID est trouvé.
 gnome_ext_installed() {
-    run_as_gnome_user gext list -a 2>/dev/null | grep -qF "$1"
+    run_as_gnome_user gext list -a 2>/dev/null \
+        | grep -oE '[[:alnum:]@._-]+' | grep -xF -- "$1" > /dev/null
+}
+
+# Vrai si l'utilisateur cible a une session ouverte (bus D-Bus de session
+# présent). gext dialogue avec GNOME Shell : lancé depuis SSH ou une console
+# sans session graphique, chaque opération échouerait.
+gnome_session_available() {
+    local user uid
+    user="$(real_user 2>/dev/null)" || return 1
+    uid="$(id -u "$user")"
+    [[ -S "/run/user/${uid}/bus" ]]
 }
 
 # Installe gnome-extensions-cli (gext) pour l'utilisateur cible via pipx.
@@ -893,34 +1101,29 @@ setup_gnome_extensions_cli() {
 # Lit gnome-extensions.list et installe/désinstalle chaque extension.
 #   $1 : chemin du fichier
 process_gnome_extensions() {
-    local file="$1"
-    local line action uuid
+    local file="$1" uuid
+    local -a adds dels
+    parse_list "$file" adds dels
 
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        # Nettoyage : espaces autour, commentaires, lignes vides
-        line="${line#"${line%%[![:space:]]*}"}"   # trim gauche
-        line="${line%"${line##*[![:space:]]}"}"   # trim droite
-        [[ -z "$line" || "$line" == \#* ]] && continue
-
-        # Détermine l'action : add:/del:, sinon add implicite
-        case "$line" in
-            add:*) action="add"; uuid="${line#add:}" ;;
-            del:*) action="del"; uuid="${line#del:}" ;;
-            *)     action="add"; uuid="$line" ;;
-        esac
-
-        if [[ "$action" == "add" ]] && ! gnome_ext_installed "$uuid"; then
-            # --filesystem est une option globale de gext : elle doit précéder
-            # la sous-commande (« gext install --filesystem » est refusé).
-            run "Installation extension GNOME $uuid" \
-                run_as_gnome_user gext --filesystem install "$uuid"
-            run "Activation extension GNOME $uuid" \
-                run_as_gnome_user gext enable "$uuid"
-        elif [[ "$action" == "del" ]] && gnome_ext_installed "$uuid"; then
+    for uuid in "${dels[@]}"; do
+        if gnome_ext_installed "$uuid"; then
             run "Suppression extension GNOME $uuid" \
                 run_as_gnome_user gext uninstall "$uuid"
         fi
-    done < "$file"
+    done
+
+    for uuid in "${adds[@]}"; do
+        gnome_ext_installed "$uuid" && continue
+        # --filesystem est une option globale de gext : elle doit précéder
+        # la sous-commande (« gext install --filesystem » est refusé).
+        # L'activation n'est tentée que si l'installation a réussi : sinon
+        # elle échouerait à son tour et compterait une seconde erreur.
+        if run "Installation extension GNOME $uuid" \
+            run_as_gnome_user gext --filesystem install "$uuid"; then
+            run "Activation extension GNOME $uuid" \
+                run_as_gnome_user gext enable "$uuid"
+        fi
+    done
 }
 
 install_gnome_extensions() {
@@ -939,6 +1142,14 @@ install_gnome_extensions() {
     # stderr laissé visible : c'est l'erreur à laquelle renvoie le message.
     if ! real_user > /dev/null; then
         info "Étape ignorée (voir erreur ci-dessus)."
+        return
+    fi
+
+    # En simulation, aucune commande gext n'est lancée : inutile d'exiger
+    # une session ouverte pour montrer ce qui serait fait.
+    if [[ $DRY_RUN -eq 0 ]] && ! gnome_session_available; then
+        info "${C_YELLOW}Aucune session graphique ouverte pour $(real_user) (SSH, console ?) :${C_RESET}"
+        info "${C_YELLOW}étape ignorée. Relancez depuis un terminal de la session GNOME.${C_RESET}"
         return
     fi
 
@@ -1008,8 +1219,42 @@ clean_kernels() {
         return 0
     fi
 
+    # --limit est l'option dédiée de dnf5 pour --oldinstallonly.
     run "Suppression des anciens noyaux" \
-        dnf remove -y --oldinstallonly --setopt=installonly_limit=2
+        dnf remove -y --oldinstallonly --limit=2
+}
+
+# Instantanés Btrfs créés par --snapshot / --upgrade : rien ne les supprimait,
+# ils s'accumulaient et retenaient de plus en plus d'espace (chaque fichier
+# modifié depuis l'instantané existe en double). On conserve les plus récents.
+# La suppression est un choix (ask_choice) : jamais d'office avec --yes,
+# puisqu'un instantané peut être le seul retour arrière possible.
+clean_snapshots() {
+    if ! root_is_btrfs || [[ ! -d "$SNAPSHOT_DIR" ]]; then
+        info "Aucun instantané de ${CMD_NAME} (${SNAPSHOT_DIR})"
+        return 0
+    fi
+
+    local -a snaps old
+    mapfile -t snaps < <(find "$SNAPSHOT_DIR" -mindepth 1 -maxdepth 1 -name 'root_*' 2>/dev/null | sort -r)
+    info "Instantanés présents : ${#snaps[@]} (${SNAPSHOT_KEEP} plus récents conservés)"
+
+    if [[ ${#snaps[@]} -le $SNAPSHOT_KEEP ]]; then
+        return 0
+    fi
+    old=("${snaps[@]:$SNAPSHOT_KEEP}")
+
+    local s
+    for s in "${old[@]}"; do
+        info "  - ${s}"
+    done
+    if ! ask_choice "Supprimer ces ${#old[@]} ancien(s) instantané(s) ?"; then
+        info "Instantanés conservés."
+        return 0
+    fi
+    for s in "${old[@]}"; do
+        run "Suppression de l'instantané $(basename "$s")" btrfs subvolume delete "$s"
+    done
 }
 
 # Runtimes Flatpak devenus inutiles (souvent plusieurs centaines de Mo).
@@ -1076,6 +1321,9 @@ clean_system() {
 
     section "Journaux de ${CMD_NAME}"
     clean_setup_logs
+
+    section "Instantanés Btrfs"
+    clean_snapshots
 
     section "TRIM du SSD"
     clean_trim
@@ -1186,7 +1434,7 @@ optimize_memory() {
         info "Swap zram        : ${C_YELLOW}inactif${C_RESET}"
         info "${C_YELLOW}Les réglages ci-dessous visent un swap zram. Sans zram,${C_RESET}"
         info "${C_YELLOW}un swappiness élevé solliciterait fortement le disque.${C_RESET}"
-        if ! ask_yes_no "Appliquer quand même les réglages ?"; then
+        if ! ask_choice "Appliquer quand même les réglages ?"; then
             info "Optimisation mémoire annulée."
             return 0
         fi
@@ -1203,7 +1451,6 @@ optimize_memory() {
     info "Réglages persistants dans ${SYSCTL_CONF}"
 }
 
-#===============================================================================
 #===============================================================================
 # DÉMARRAGE (--boot)
 #
@@ -1307,10 +1554,21 @@ boot_grub_timeout() {
     fi
 
     current="$(grep -oP '^GRUB_TIMEOUT=\K.*' "$grub_default" 2>/dev/null || echo "?")"
+    current="${current//\"/}"
     info "Délai actuel du menu GRUB : ${current}s"
 
     if [[ "$current" == "1" || "$current" == "0" ]]; then
         info "Délai déjà minimal — inchangé"
+        return 0
+    fi
+
+    # Fedora Workstation masque le menu GRUB quand un seul système est
+    # installé et que le dernier démarrage a réussi (menu_auto_hide) : le
+    # délai n'est alors jamais attendu et le réduire ne fait rien gagner.
+    if grub2-editenv list 2>/dev/null | grep -qx 'menu_auto_hide=1'; then
+        info "Menu GRUB masqué automatiquement (menu_auto_hide) : le délai n'est"
+        info "attendu que si le menu s'affiche (échec du démarrage précédent,"
+        info "touche maintenue) — gain nul au démarrage normal, inchangé."
         return 0
     fi
 
@@ -1319,7 +1577,12 @@ boot_grub_timeout() {
         return 0
     fi
 
-    run "Sauvegarde de ${grub_default}.bak" cp -p "$grub_default" "${grub_default}.bak"
+    # Sans sauvegarde, pas de modification : c'est le fichier qui décide
+    # du démarrage de la machine.
+    if ! run "Sauvegarde de ${grub_default}.bak" cp -p "$grub_default" "${grub_default}.bak"; then
+        error "Sauvegarde impossible : ${grub_default} n'est pas modifié."
+        return 1
+    fi
     run "Passage de GRUB_TIMEOUT à 1" \
         sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=1/' "$grub_default"
 
@@ -1371,7 +1634,6 @@ optimize_boot() {
     info "Comparer ensuite avec : ${C_YELLOW}systemd-analyze${C_RESET}"
 }
 
-#===============================================================================
 #===============================================================================
 # PORTABLE / BATTERIE (--laptop)
 #
@@ -1449,7 +1711,7 @@ laptop_power_manager() {
         info "Actuellement : ${C_YELLOW}aucun gestionnaire installé${C_RESET}"
     fi
 
-    if ! ask_yes_no "Installer TLP à la place ?"; then
+    if ! ask_choice "Installer TLP à la place ?"; then
         if [[ -z "$ppd_pkg" ]]; then
             # Paquet fourni par Fedora pour le sélecteur de profil de GNOME
             local default_ppd="power-profiles-daemon"
@@ -1535,7 +1797,7 @@ laptop_powertop() {
     info "${C_YELLOW}L'auto-tune active l'économie d'énergie sur les ports USB :${C_RESET}"
     info "${C_YELLOW}certaines souris ou webcams peuvent se déconnecter par moments.${C_RESET}"
 
-    if ! ask_yes_no "Appliquer powertop --auto-tune à chaque démarrage ?"; then
+    if ! ask_choice "Appliquer powertop --auto-tune à chaque démarrage ?"; then
         info "Auto-tune non configuré (powertop reste utilisable manuellement)."
         return 0
     fi
@@ -1581,7 +1843,7 @@ optimize_laptop() {
     else
         info "${C_YELLOW}Aucune batterie détectée : cette machine semble être un poste fixe.${C_RESET}"
         info "${C_YELLOW}Ces réglages visent l'autonomie et peuvent brider les performances.${C_RESET}"
-        if ! ask_yes_no "Continuer quand même ?"; then
+        if ! ask_choice "Continuer quand même ?"; then
             info "Optimisation portable annulée."
             return 0
         fi
@@ -1604,7 +1866,6 @@ optimize_laptop() {
     fi
 }
 
-#===============================================================================
 #===============================================================================
 # SÉCURITÉ / RÉSEAU (--security)
 #
@@ -1692,23 +1953,34 @@ security_firewall() {
     fi
 }
 
-# Mises à jour automatiques en mode « télécharger et prévenir ». Le paquet
-# diffère selon la génération de DNF : dnf5-plugin-automatic sur dnf5,
-# dnf-automatic sur dnf4.
-security_auto_updates() {
-    # Le nom du paquet, du minuteur et du fichier de configuration diffèrent
-    # selon la génération de DNF. Le paquet dnf5 fournit les deux minuteurs
-    # (dnf-automatic.timer et dnf5-automatic.timer) : c'est dnf5-automatic
-    # qu'il faut activer, et sa configuration effective est dans
-    # /etc/dnf/dnf5-plugins/automatic.conf, pas /etc/dnf/automatic.conf.
-    local pkg="dnf-automatic" timer="dnf-automatic.timer"
-    local conf="/etc/dnf/automatic.conf"
-
-    if dnf --version 2>/dev/null | grep -q '^dnf5'; then
-        pkg="dnf5-plugin-automatic"
-        timer="dnf5-automatic.timer"
-        conf="/etc/dnf/dnf5-plugins/automatic.conf"
+# Fixe une option de la section [commands] de la configuration de
+# dnf5-automatic : remplace la valeur si la clé existe, sinon l'ajoute
+# juste sous l'en-tête [commands] (créé s'il manque). Un simple sed de
+# remplacement ne suffirait pas : une clé commentée ou absente resterait
+# à sa valeur par défaut, apply_updates compris.
+#   $1 : clé   $2 : valeur   $3 : fichier
+automatic_conf_set() {
+    local key="$1" value="$2" conf="$3"
+    if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$conf"; then
+        run "Option ${key} = ${value}" \
+            sed -i -E "s/^[[:space:]]*${key}[[:space:]]*=.*/${key} = ${value}/" "$conf"
+    elif grep -q '^\[commands\]' "$conf"; then
+        run "Option ${key} = ${value}" \
+            sed -i "/^\[commands\]/a ${key} = ${value}" "$conf"
+    else
+        run "Option ${key} = ${value}" \
+            bash -c "printf '\n[commands]\n%s = %s\n' '$key' '$value' >> '$conf'"
     fi
+}
+
+# Mises à jour automatiques en mode « télécharger sans installer ».
+# Fedora 43+ n'a plus que dnf5 : paquet dnf5-plugin-automatic, minuteur
+# dnf5-automatic.timer (le paquet fournit aussi dnf-automatic.timer, qu'il
+# ne faut pas activer) et configuration dans
+# /etc/dnf/dnf5-plugins/automatic.conf, pas /etc/dnf/automatic.conf.
+security_auto_updates() {
+    local pkg="dnf5-plugin-automatic" timer="dnf5-automatic.timer"
+    local conf="/etc/dnf/dnf5-plugins/automatic.conf"
 
     if systemctl is-enabled --quiet dnf-automatic.timer 2>/dev/null \
         || systemctl is-enabled --quiet dnf5-automatic.timer 2>/dev/null; then
@@ -1716,8 +1988,12 @@ security_auto_updates() {
         return 0
     fi
 
+    # Par défaut, dnf5-automatic n'envoie aucune notification au bureau
+    # (emit_via = stdio : le résultat va dans le journal système). On ne
+    # promet donc qu'un téléchargement, consultable à la demande.
     info "Les mises à jour de sécurité peuvent être téléchargées"
-    info "automatiquement, avec notification (sans installation silencieuse)."
+    info "automatiquement, sans jamais être installées seules. Le résultat"
+    info "est consigné dans le journal système (pas de notification au bureau)."
 
     if ! ask_yes_no "Activer les mises à jour automatiques (téléchargement seul) ?"; then
         info "Mises à jour automatiques non activées."
@@ -1735,14 +2011,13 @@ security_auto_updates() {
     # que l'installation manuelle soit immédiate, sans rien appliquer seul.
     if [[ -f "$conf" ]]; then
         run "Sauvegarde de ${conf}.bak" cp -p "$conf" "${conf}.bak"
-        run "Configuration : téléchargement sans installation" \
-            sed -i -e 's/^upgrade_type\s*=.*/upgrade_type = security/' \
-                   -e 's/^download_updates\s*=.*/download_updates = yes/' \
-                   -e 's/^apply_updates\s*=.*/apply_updates = no/' "$conf"
+        automatic_conf_set upgrade_type security "$conf"
+        automatic_conf_set download_updates yes "$conf"
+        automatic_conf_set apply_updates no "$conf"
     else
-        # Avec dnf5, le fichier de /etc n'est pas livré par le paquet (simple
-        # surcharge facultative de /usr/share/dnf5/dnf5-plugins/automatic.conf) :
-        # on le crée avec les seules valeurs à imposer, le reste étant hérité.
+        # Le fichier de /etc n'est pas livré par le paquet (simple surcharge
+        # facultative de /usr/share/dnf5/dnf5-plugins/automatic.conf) : on
+        # le crée avec les seules valeurs à imposer, le reste étant hérité.
         run "Configuration : téléchargement sans installation (${conf})" \
             bash -c "install -d '$(dirname "$conf")' && cat > '$conf' <<'AUTOMATIC'
 # Généré par fedora-setup --security
@@ -1755,6 +2030,7 @@ AUTOMATIC"
 
     run "Activation du minuteur ${timer}" systemctl enable --now "$timer"
     info "Mises à jour en attente visibles avec : ${C_YELLOW}dnf check-update${C_RESET}"
+    info "Dernières exécutions : ${C_YELLOW}journalctl -u dnf5-automatic${C_RESET}"
 }
 
 # DNS chiffré (DNS-over-TLS). Volontairement prudent : si le résolveur
@@ -1794,7 +2070,7 @@ security_dns() {
     info "Le DNS non chiffré est lisible par tout intermédiaire réseau."
     info "DNS-over-TLS chiffre ces requêtes (résolveur : Quad9, 9.9.9.9)."
 
-    if ! ask_yes_no "Activer DNS-over-TLS via Quad9 ?"; then
+    if ! ask_choice "Activer DNS-over-TLS via Quad9 ?"; then
         info "Configuration DNS inchangée."
         return 0
     fi
@@ -1803,17 +2079,29 @@ security_dns() {
     local conf="${conf_dir}/99-fedora-setup-dot.conf"
 
     # opportunistic plutôt que yes : en mode strict, un portail captif ou un
-    # réseau bloquant le port 853 rend toute résolution impossible.
+    # réseau bloquant le port 853 rend toute résolution impossible. Revers :
+    # ce mode ne vérifie pas l'identité du serveur et retombe en clair sans
+    # prévenir si TLS échoue — il protège de l'écoute passive, pas d'un
+    # attaquant actif.
+    #
+    # Domains=~. : sans lui, systemd-resolved continue d'interroger aussi le
+    # serveur DNS fourni par le réseau (DHCP, via NetworkManager), en clair,
+    # et retient la première réponse : l'essentiel des requêtes échapperait
+    # au chiffrement. « ~. » fait de Quad9 la route par défaut de tous les
+    # noms ; les domaines de recherche propres au réseau restent résolus par
+    # son serveur.
     run "Configuration de DNS-over-TLS" \
         bash -c "install -d '$conf_dir' && cat > '$conf' <<'RESOLVED'
 # Généré par fedora-setup --security
 [Resolve]
 DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net
+Domains=~.
 DNSOverTLS=opportunistic
 RESOLVED"
 
     run "Redémarrage de systemd-resolved" systemctl restart systemd-resolved
-    info "Vérifier avec : ${C_YELLOW}resolvectl status${C_RESET}"
+    info "Vérifier avec : ${C_YELLOW}resolvectl status${C_RESET} (Global : +DNSOverTLS, DNS Domain ~.)"
+    info "Aucune requête en clair : ${C_YELLOW}sudo tcpdump -ni any 'port 53 and not net 127.0.0.0/8'${C_RESET} doit rester muet"
     info "Pour annuler : supprimer ${conf} et redémarrer systemd-resolved"
 }
 
@@ -1837,7 +2125,6 @@ secure_system() {
     info "État du pare-feu : ${C_YELLOW}sudo firewall-cmd --list-all${C_RESET}"
 }
 
-#===============================================================================
 #===============================================================================
 # OUTILS DE DÉVELOPPEMENT (--devtools)
 #
@@ -1890,7 +2177,7 @@ devtools_virtualization() {
         info "${C_YELLOW}Aucune extension de virtualisation (VT-x / AMD-V) détectée.${C_RESET}"
         info "${C_YELLOW}Vérifiez qu'elle est activée dans le BIOS/UEFI. Sans elle,${C_RESET}"
         info "${C_YELLOW}les machines virtuelles seraient émulées et très lentes.${C_RESET}"
-        if ! ask_yes_no "Installer quand même la virtualisation ?"; then
+        if ! ask_choice "Installer quand même la virtualisation ?"; then
             info "Virtualisation ignorée."
             return 0
         fi
@@ -1910,12 +2197,24 @@ devtools_virtualization() {
         # il ne tire ni virt-manager ni qemu-kvm. Les paquets sont donc
         # nommés explicitement pour obtenir un environnement réellement
         # utilisable (moteur, démon, interface graphique, réseau NAT).
-        run "Installation de KVM / libvirt / virt-manager" \
+        if run "Installation de KVM / libvirt / virt-manager" \
             dnf install -y qemu-kvm libvirt libvirt-daemon-config-network \
-                virt-install virt-manager
+                virt-install virt-manager; then
+            # Fedora utilise les démons modulaires de libvirt (un par pilote,
+            # activés à la demande par leur socket) et non plus le démon
+            # monolithique libvirtd, obsolète. Les presets les activent à
+            # l'installation sans les démarrer : on les démarre pour que
+            # virt-manager fonctionne sans redémarrage. Fait uniquement juste
+            # après l'installation : une virtualisation déjà en place et
+            # volontairement désactivée n'est jamais réactivée.
+            local drv sockets=()
+            for drv in qemu network storage nodedev secret interface nwfilter; do
+                sockets+=("virt${drv}d.socket" "virt${drv}d-ro.socket")
+            done
+            run "Activation des démons libvirt (sockets)" \
+                systemctl enable --now "${sockets[@]}"
+        fi
     fi
-
-    run "Activation de libvirtd" systemctl enable --now libvirtd
 
     # Sans appartenance au groupe libvirt, virt-manager réclame le mot de
     # passe root à chaque lancement.
@@ -1974,7 +2273,6 @@ install_devtools() {
 }
 
 #===============================================================================
-#===============================================================================
 # BASHRC (installation explicite, hors du flux principal)
 #
 # Installe ~/.bashrc de l'utilisateur cible ($SUDO_USER) depuis le gabarit
@@ -2000,13 +2298,21 @@ install_bashrc() {
 
     section "Installation de ~/.bashrc pour ${user}"
 
+    # Une sauvegarde déjà présente n'est jamais écrasée : relancer --bashrc
+    # après avoir retouché le fichier installé perdrait sinon l'original.
     if [[ -f "$dest" ]] && ! cmp -s "$bashrc_example" "$dest"; then
-        run "Sauvegarde de l'ancien .bashrc (${dest}.bak)" \
-            cp -p "$dest" "${dest}.bak"
+        local backup="${dest}.bak"
+        [[ -e "$backup" ]] && backup="${dest}.bak.$(date '+%Y%m%d-%H%M%S')"
+        run "Sauvegarde de l'ancien .bashrc (${backup})" \
+            cp -p "$dest" "$backup"
     fi
 
+    # Groupe principal réel de l'utilisateur : il ne porte pas forcément son
+    # nom (annuaire d'entreprise, groupe « users »…).
+    local group
+    group="$(id -gn "$user")"
     run "Installation de ${dest}" \
-        install -m 644 -o "$user" -g "$user" "$bashrc_example" "$dest"
+        install -m 644 -o "$user" -g "$group" "$bashrc_example" "$dest"
 }
 
 #===============================================================================
@@ -2186,7 +2492,7 @@ upgrade_preflight() {
         info "${C_YELLOW}La machine est sur batterie. L'installation dure souvent${C_RESET}"
         info "${C_YELLOW}plus de 30 minutes : une coupure en plein milieu peut${C_RESET}"
         info "${C_YELLOW}laisser le système inutilisable. Branchez le secteur.${C_RESET}"
-        if ! ask_yes_no "Continuer quand même sur batterie ?"; then
+        if ! ask_choice "Continuer quand même sur batterie ?"; then
             return 1
         fi
     fi
@@ -2331,6 +2637,9 @@ upgrade_fedora() {
 
 readonly SNAPSHOT_DIR="/.snapshots"
 
+# Nombre d'instantanés conservés par --clean (les plus récents).
+readonly SNAPSHOT_KEEP=3
+
 # Vrai si la racine est un système de fichiers Btrfs.
 root_is_btrfs() {
     [[ "$(findmnt -no FSTYPE / 2>/dev/null)" == "btrfs" ]]
@@ -2362,6 +2671,14 @@ create_snapshot() {
         info "Lister : ${C_YELLOW}sudo btrfs subvolume list /${C_RESET}"
         info "Supprimer : ${C_YELLOW}sudo btrfs subvolume delete ${name}${C_RESET}"
         info "${C_YELLOW}Note : un instantané n'est pas une sauvegarde (même disque).${C_RESET}"
+        # /boot (ext4) et /home (sous-volume séparé) ne sont pas dans
+        # l'instantané : revenir en arrière après une mise à jour du noyau
+        # laisserait /boot désynchronisé de /lib/modules. Le cas d'usage sûr
+        # est la récupération de fichiers ; la restauration complète est
+        # décrite dans la documentation (Dépannage).
+        info "${C_YELLOW}Non inclus : /boot (noyaux) et /home. Restauration complète :${C_RESET}"
+        info "${C_YELLOW}voir Dépannage > Revenir à un instantané Btrfs.${C_RESET}"
+        info "Les ${SNAPSHOT_KEEP} plus récents sont conservés par ${C_YELLOW}sudo ${CMD_NAME} --clean${C_RESET}"
     fi
 }
 
@@ -2565,13 +2882,23 @@ install_command() {
     # (--install écrase toujours ; --update, lui, n'y touche jamais). En
     # simulation, INSTALL_DIR peut ne pas exister : on énumère alors les
     # gabarits du dépôt source, qui sont les mêmes.
-    local src_dir="$INSTALL_DIR" example name
+    #
+    # Une liste personnalisée (différente de son gabarit) est d'abord
+    # sauvegardée en <liste>.bak.<horodatage> : un --install relancé par
+    # erreur ne doit pas faire perdre des mois de personnalisation.
+    local src_dir="$INSTALL_DIR" example name list stamp
+    stamp="$(date '+%Y%m%d-%H%M%S')"
     [[ $DRY_RUN -eq 1 && ! -d "$INSTALL_DIR" ]] && src_dir="$SCRIPT_DIR"
     for example in "${src_dir}"/*.list.example; do
         [[ -e "$example" ]] || continue
         name="$(basename "$example")"
+        list="${INSTALL_DIR}/${name%.example}"
+        if [[ -f "$list" ]] && ! cmp -s "$list" "$example"; then
+            run "Sauvegarde de ${name%.example} (${name%.example}.bak.${stamp})" \
+                cp -p "$list" "${list}.bak.${stamp}"
+        fi
         run "Régénération de ${name%.example}" \
-            install -m 644 "${INSTALL_DIR}/${name}" "${INSTALL_DIR}/${name%.example}"
+            install -m 644 "${INSTALL_DIR}/${name}" "$list"
     done
 
     # Lien symbolique dans le PATH -> commande accessible partout
@@ -2628,11 +2955,24 @@ uninstall_command() {
 # ARGUMENTS
 #===============================================================================
 
+# Mémorise l'action autonome demandée. Une seule par exécution : avec
+# « --clean --memory », seule la dernière était lancée, sans un mot.
+#   $1 : fonction à appeler   $2 : option correspondante (message)
+set_action() {
+    if [[ -n "$ACTION" && "$ACTION" != "$1" ]]; then
+        error "Une seule action à la fois : ${ACTION_OPT} et $2 sont incompatibles."
+        error "Lancez-les l'une après l'autre."
+        exit 1
+    fi
+    ACTION="$1"
+    ACTION_OPT="$2"
+}
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
         # Les options -r/-f/-d/-e attendent un fichier : sans lui, set -u
         # interromprait le script sur un obscur « $2 : variable sans liaison ».
-        if [[ "$1" =~ ^-[rfde]$ && $# -lt 2 ]]; then
+        if [[ "$1" =~ ^-[rfde]$ ]] && [[ $# -lt 2 || "$2" == -* ]]; then
             error "L'option $1 attend un nom de fichier."
             exit 1
         fi
@@ -2656,19 +2996,19 @@ parse_args() {
             # la ligne de commande doit d'abord être lu, faute de quoi un
             # « --clean --dry-run » lancerait le nettoyage pour de vrai,
             # DRY_RUN n'étant pas encore positionné.
-            --install)     ACTION="install_command"; shift ;;
-            --update)      ACTION="update_command"; shift ;;
-            --uninstall)   ACTION="uninstall_command"; shift ;;
-            --bashrc)      ACTION="install_bashrc"; shift ;;
-            --docker)      ACTION="install_docker"; shift ;;
-            --clean)       ACTION="clean_system"; shift ;;
-            --memory)      ACTION="optimize_memory"; shift ;;
-            --boot)        ACTION="optimize_boot"; shift ;;
-            --laptop)      ACTION="optimize_laptop"; shift ;;
-            --security)    ACTION="secure_system"; shift ;;
-            --devtools)    ACTION="install_devtools"; shift ;;
-            --upgrade)     ACTION="upgrade_fedora"; shift ;;
-            --update-system) ACTION="update_only"; shift ;;
+            --install)       set_action "install_command" "--install"; shift ;;
+            --update)        set_action "update_command" "--update"; shift ;;
+            --uninstall)     set_action "uninstall_command" "--uninstall"; shift ;;
+            --bashrc)        set_action "install_bashrc" "--bashrc"; shift ;;
+            --docker)        set_action "install_docker" "--docker"; shift ;;
+            --clean)         set_action "clean_system" "--clean"; shift ;;
+            --memory)        set_action "optimize_memory" "--memory"; shift ;;
+            --boot)          set_action "optimize_boot" "--boot"; shift ;;
+            --laptop)        set_action "optimize_laptop" "--laptop"; shift ;;
+            --security)      set_action "secure_system" "--security"; shift ;;
+            --devtools)      set_action "install_devtools" "--devtools"; shift ;;
+            --upgrade)       set_action "upgrade_fedora" "--upgrade"; shift ;;
+            --update-system) set_action "update_only" "--update-system"; shift ;;
             -h|--help)     usage; exit 0 ;;
             *)             error "Option inconnue : $1"; usage; exit 1 ;;
         esac
@@ -2729,4 +3069,8 @@ main() {
     [[ $COUNT_FAIL -eq 0 ]]
 }
 
-main "$@"
+# Sourcé (tests unitaires, tests/*.bats) : seules les fonctions sont
+# chargées, rien n'est exécuté.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

@@ -44,8 +44,8 @@ add:mediainfo-gui
 add:keepassxc
 
 # --- Compression ---
-add:p7zip
-add:p7zip-plugins
+# 7zip remplace p7zip / p7zip-plugins, retirés de Fedora (commande 7z)
+add:7zip
 add:unrar
 
 # --- Paquets issus des dépôts tiers (voir repos.list) ---

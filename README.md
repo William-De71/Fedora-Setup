@@ -56,7 +56,7 @@ hybride. Lancé sans option, il déroule un flux complet :
 | 1 | **DNF** | Téléchargements parallèles, miroir le plus rapide, 2 noyaux conservés — n'écrase jamais une valeur existante |
 | 2 | **Dépôts** | RPM Fusion free/nonfree (+ tainted), openh264, Flathub, dépôts tiers optionnels (`repos.list`) |
 | 3 | **Mises à jour** | Paquets RPM, Flatpaks et firmwares (fwupd) |
-| 4 | **Pilotes graphiques** | NVIDIA (`akmod-nvidia`, CUDA, VAAPI), Intel (`intel-media-driver`), AMD (Mesa freeworld) — cumulables sur un hybride |
+| 4 | **Pilotes graphiques** | NVIDIA (`akmod-nvidia`, branche choisie selon la génération du GPU, CUDA, VAAPI), Intel (`intel-media-driver`), AMD (Mesa freeworld) — cumulables sur un hybride |
 | 5 | **Codecs** | ffmpeg complet, groupes multimédia RPM Fusion |
 | 6 | **Paquets** | RPM et Flatpaks d'après vos propres listes |
 | 7 | **Extensions GNOME** | Par UUID, via `gnome-extensions-cli` |
