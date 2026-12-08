@@ -126,6 +126,10 @@
                     <td><code>cp ~/.bashrc.bak ~/.bashrc</code></td>
                 </tr>
                 <tr>
+                    <td>Listes régénérées (<code>--install</code>)</td>
+                    <td><code>sudo cp /opt/fedora-setup/rpm.list.bak.&lt;date&gt; /opt/fedora-setup/rpm.list</code> (idem pour les autres listes)</td>
+                </tr>
+                <tr>
                     <td>Instantané Btrfs (<code>--snapshot</code>)</td>
                     <td><code>sudo btrfs subvolume delete /.snapshots/root_...</code></td>
                 </tr>
@@ -195,14 +199,49 @@
                 Les extensions GNOME, <code>--bashrc</code> et les ajouts de groupe
                 s'appliquent à l'utilisateur réel, identifié via la variable que
                 <code>sudo</code> renseigne. Lancé en root direct — après un
-                <code>su -</code> par exemple — cette variable n'existe pas.
-                Lancez le script avec <code>sudo</code> depuis votre session.
+                <code>su -</code> par exemple — cette variable n'existe pas ;
+                lancé avec <code>sudo</code> depuis un shell déjà root
+                (<code>sudo -s</code>), elle vaut <code>root</code>, ce que le
+                script refuse aussi. Lancez le script avec <code>sudo</code>
+                depuis votre session.
             </p>
         </div>
 
     </div>
 
     <h2 id="nvidia">NVIDIA</h2>
+
+    <h3>Quel pilote pour quelle carte</h3>
+
+    <p>
+        Le paquet <code>akmod-nvidia</code> de RPM Fusion suit toujours le
+        dernier pilote, qui abandonne régulièrement des générations de GPU.
+        Le script choisit donc la branche d'après le nom de code de la puce
+        affiché par <code>lspci</code> :
+    </p>
+
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr><th>Puce (lspci)</th><th>Génération</th><th>Paquet installé</th></tr>
+            </thead>
+            <tbody>
+                <tr><td><code>TU</code>, <code>GA</code>, <code>AD</code>, <code>GB</code>…</td><td>Turing et plus récentes</td><td><code>akmod-nvidia</code></td></tr>
+                <tr><td><code>GM</code>, <code>GP</code>, <code>GV</code></td><td>Maxwell, Pascal, Volta</td><td><code>akmod-nvidia-580xx</code></td></tr>
+                <tr><td><code>GK</code></td><td>Kepler</td><td><code>akmod-nvidia-470xx</code></td></tr>
+                <tr><td><code>GF</code></td><td>Fermi</td><td><code>akmod-nvidia-390xx</code></td></tr>
+            </tbody>
+        </table>
+    </div>
+
+    <p>
+        Un pilote NVIDIA déjà installé, quelle que soit sa branche, n'est
+        jamais remplacé. Pour une puce plus ancienne, aucun pilote propriétaire
+        n'est maintenu : le pilote libre <code>nouveau</code> reste en place.
+    </p>
+
+<pre><code><span class="prompt">$</span> lspci | grep -i nvidia              <span class="cmt"># nom de code de la puce</span>
+<span class="prompt">$</span> rpm -qa 'akmod-nvidia*'            <span class="cmt"># branche installée</span></code></pre>
 
     <div class="note warn">
         <div class="note-label">Ne redémarrez pas tout de suite</div>
@@ -232,6 +271,46 @@
     </p>
 
 <pre><code><span class="prompt">$</span> mokutil --sb-state   <span class="cmt"># état de Secure Boot</span></code></pre>
+
+    <h2 id="instantane">Revenir à un instantané Btrfs</h2>
+
+    <p>
+        Les instantanés de <code>--snapshot</code> sont en lecture seule, dans
+        <code>/.snapshots/root_AAAAMMJJ-HHMMSS</code>. Le cas le plus simple,
+        et le plus sûr, est de <strong>récupérer un fichier</strong> :
+    </p>
+
+<pre><code><span class="prompt">$</span> sudo cp -a /.snapshots/root_20260101-120000/etc/fichier.conf /etc/</code></pre>
+
+    <div class="note warn">
+        <div class="note-label">Restauration complète : /boot n'est pas inclus</div>
+        <p>
+            Sur Fedora, <code>/boot</code> est une partition ext4 séparée : les
+            noyaux installés après l'instantané y restent, mais leurs modules
+            (<code>/lib/modules</code>) disparaissent avec la restauration.
+            Au redémarrage, choisissez dans le menu GRUB un noyau antérieur à
+            l'instantané. <code>/home</code>, sous-volume distinct, n'est pas
+            touché.
+        </p>
+    </div>
+
+    <p>Restauration complète de <code>/</code>, depuis une clé USB Fedora « live » :</p>
+
+<pre><code><span class="prompt">$</span> lsblk -f                                              <span class="cmt"># repérer la partition btrfs</span>
+<span class="prompt">$</span> sudo mount -o subvolid=5 /dev/nvme0n1p3 /mnt          <span class="cmt"># racine du système de fichiers</span>
+<span class="prompt">$</span> sudo mv /mnt/root /mnt/root.casse
+<span class="prompt">$</span> sudo btrfs subvolume snapshot /mnt/root.casse/.snapshots/root_... /mnt/root
+<span class="prompt">$</span> sudo rmdir /mnt/root/.snapshots
+<span class="prompt">$</span> sudo mv /mnt/root.casse/.snapshots /mnt/root/          <span class="cmt"># garder les instantanés</span>
+<span class="prompt">$</span> sudo umount /mnt &amp;&amp; reboot</code></pre>
+
+    <p>
+        Une fois redémarré sur le noyau antérieur, réalignez paquets et
+        <code>/boot</code> avec <code>sudo dnf distro-sync</code>, puis
+        supprimez l'ancienne racine :
+        <code>sudo btrfs subvolume delete /mnt/root.casse</code> (après un
+        nouveau montage <code>subvolid=5</code>).
+    </p>
 
     <h2 id="codes">Codes de sortie</h2>
 

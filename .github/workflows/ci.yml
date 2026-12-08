@@ -16,7 +16,7 @@ jobs:
     name: ShellCheck & cohérence
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Syntaxe bash
         run: |
@@ -25,7 +25,7 @@ jobs:
           bash -n bashrc.example
 
       - name: ShellCheck
-        run: shellcheck -S warning fedora-setup.sh release.sh
+        run: shellcheck -S warning fedora-setup.sh release.sh tools/check-packages.sh
 
       # release.sh met à jour la version du script ET de la documentation :
       # une divergence signale une modification manuelle oubliée.
@@ -38,6 +38,21 @@ jobs:
             echo "::error::Version différente de v${version} dans : $bad"
             exit 1
           fi
+
+  # Fonctions pures du script (listes, options, choix du pilote NVIDIA…),
+  # sourcé sans exécuter main().
+  tests:
+    name: Tests unitaires (bats)
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Installation de bats
+        run: sudo apt-get update -q && sudo apt-get install -y -q bats
+
+      - name: bats
+        run: bats tests/
 
   smoke:
     name: Simulation sur Fedora ${{ matrix.fedora }}
@@ -53,7 +68,7 @@ jobs:
     # mode simulation est exercé, aucune commande n'est exécutée.
     container: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: --help et --version
         run: |
@@ -70,3 +85,27 @@ jobs:
             ./fedora-setup.sh "$opt" --dry-run --yes
             echo "::endgroup::"
           done
+
+  # La simulation n'exécute jamais dnf : un paquet renommé ou retiré des
+  # dépôts n'y apparaît pas, alors qu'en réel dnf5 refuse toute la
+  # transaction. On vérifie donc que chaque nom existe, sur chaque version.
+  packages:
+    name: Paquets disponibles sur Fedora ${{ matrix.fedora }}
+    runs-on: ubuntu-latest
+    needs: lint
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ["44", "45"]
+    container: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Activation de RPM Fusion
+        run: |
+          dnf install -y -q \
+            "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-${{ matrix.fedora }}.noarch.rpm" \
+            "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${{ matrix.fedora }}.noarch.rpm"
+
+      - name: Existence des paquets
+        run: ./tools/check-packages.sh

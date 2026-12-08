@@ -68,7 +68,8 @@
     <p>
         Le script pose des questions pour les dépôts tiers. Répondez au fur et à
         mesure, ou utilisez <code>--yes</code> pour tout accepter sans
-        interruption.
+        interruption (les choix risqués des options autonomes restent alors à
+        « non », voir <a href="options.html#yes"><code>--yes</code></a>).
     </p>
 
     <h3>Puis, selon la machine</h3>
@@ -224,6 +225,17 @@ add:com.spotify.Client</code></pre>
         exemple <code>add:vivaldi-stable</code>. Ces lignes sont déjà présentes,
         commentées, dans le gabarit.
     </p>
+
+    <div class="note warn">
+        <div class="note-label">Les dépôts du gabarit sont commentés</div>
+        <p>
+            Ajouter un dépôt importe sa clé GPG, à laquelle <code>rpm</code>
+            fait ensuite confiance pour <strong>tous</strong> les paquets, pas
+            seulement ceux de ce dépôt. Décommentez dans
+            <code>repos.list</code> uniquement les dépôts dont vous installez
+            réellement les paquets.
+        </p>
+    </div>
 
     <p>Pour retrouver l'URL et la clé d'un dépôt déjà présent sur votre machine :</p>
 

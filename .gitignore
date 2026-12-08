@@ -7,3 +7,6 @@ rpm.list
 flatpak.list
 repos.list
 gnome-extensions.list
+
+# Sauvegardes des listes créées par --install
+*.list.bak.*

@@ -4,3 +4,4 @@
 .gitattributes      export-ignore
 tools/**            export-ignore
 release.sh          export-ignore
+tests/**            export-ignore
